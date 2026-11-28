@@ -1,17 +1,25 @@
 """OPC UA link to the CODESYS PLC.
 
-Each exchange reads ``abDataToXbox`` (ARRAY[0..1] OF BOOL) from the PLC and
-writes ``abDataFromXbox`` (ARRAY[0..13] OF BOOL) and ``afDataFromXbox``
-(ARRAY[0..9] OF LREAL) in one write request; all three nodes are looked up by
+Each exchange reads ``abDataToXbox`` (ARRAY[0..7] OF BOOL) from the PLC and
+writes ``abDataFromXbox`` (ARRAY[0..15] OF BOOL) and ``afDataFromXbox``
+(ARRAY[0..7] OF LREAL) in one write request; all three nodes are looked up by
 their browse paths. The session logs in anonymously. It is opened on the first
 exchange and re-opened after errors, at most once per ``retry_interval`` seconds.
+On each connect the sizes of the two written arrays are checked, so a PLC
+program with other sizes is reported by name instead of as BadOutOfRange.
+A failure is logged once per outage (and again if its reason changes), the
+recovery once.
+
+With ``toggle_index`` set, that abDataFromXbox element flips every
+TOGGLE_PERIOD_S in each write: a watchdog for the PLC, which can go to a safe
+state when the bit stops changing (gateway stopped, link down, Pi hung).
 
 Uses asyncua's blocking wrapper: every Client runs its own event-loop thread
 until it is disconnected, so the gateway thread can call it like a normal API.
 """
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from time import monotonic
 
 from asyncua import ua
@@ -20,9 +28,21 @@ from asyncua.sync import Client
 log = logging.getLogger(__name__)
 
 # Array lengths of the PLC variables; CODESYS only accepts writes of the whole array.
-AB_TO_XBOX_LEN = 2  # abDataToXbox: ARRAY[0..1] OF BOOL
-AB_FROM_XBOX_LEN = 14  # abDataFromXbox: ARRAY[0..13] OF BOOL
-AF_FROM_XBOX_LEN = 10  # afDataFromXbox: ARRAY[0..9] OF LREAL
+AB_TO_XBOX_LEN = 8  # abDataToXbox: ARRAY[0..7] OF BOOL
+AB_FROM_XBOX_LEN = 16  # abDataFromXbox: ARRAY[0..15] OF BOOL
+AF_FROM_XBOX_LEN = 8  # afDataFromXbox: ARRAY[0..7] OF LREAL
+
+TOGGLE_PERIOD_S = 0.5  # the toggle bit flips this often
+
+
+def _check_size(value: object, name: str, expected: int) -> None:
+    """Raise ValueError unless ``value``, as read from the PLC, has ``expected`` elements."""
+    if not isinstance(value, list):
+        raise ValueError(
+            f"{name} on the PLC is a {type(value).__name__}, expected {expected} elements"
+        )
+    if len(value) != expected:
+        raise ValueError(f"{name} on the PLC has {len(value)} elements, expected {expected}")
 
 
 class CodesysOpcUa:
@@ -41,17 +61,25 @@ class CodesysOpcUa:
         path_in_abDataToXbox: Sequence[str],
         path_out_abDataFromXbox: Sequence[str],
         path_out_afDataFromXbox: Sequence[str],
+        toggle_index: int | None = None,
         timeout: float = 2.0,
         retry_interval: float = 1.0,
+        clock: Callable[[], float] = monotonic,
     ) -> None:
+        if toggle_index is not None and not 0 <= toggle_index < AB_FROM_XBOX_LEN:
+            raise ValueError(
+                f"toggle_index must be 0..{AB_FROM_XBOX_LEN - 1}, got {toggle_index}"
+            )
         self.ip = ip
         self.port = port
         self.url = f"opc.tcp://{ip}:{port}"
         self.path_in_abDataToXbox = list(path_in_abDataToXbox)
         self.path_out_abDataFromXbox = list(path_out_abDataFromXbox)
         self.path_out_afDataFromXbox = list(path_out_afDataFromXbox)
+        self.toggle_index = toggle_index  # abDataFromXbox element that flips every TOGGLE_PERIOD_S
         self.timeout = timeout  # seconds the PLC may take to answer one request
         self.retry_interval = retry_interval
+        self._clock = clock
 
         self._client: Client | None = None
         self._session_open = False  # connect() of the current client succeeded
@@ -60,7 +88,7 @@ class CodesysOpcUa:
         self._af_from_xbox_node = None  # afDataFromXbox: Xbox -> PLC
         self._ab_to_xbox = [False] * AB_TO_XBOX_LEN  # last abDataToXbox read
         self._retry_at = 0.0  # monotonic time of the next allowed connect attempt
-        self._link_down = False  # True once the current outage has been logged
+        self._failure: str | None = None  # reason of the current outage as logged; None = link works
 
     @property
     def connected(self) -> bool:
@@ -77,12 +105,16 @@ class CodesysOpcUa:
             self._ab_to_xbox_node = root.get_child(self.path_in_abDataToXbox)
             self._ab_from_xbox_node = root.get_child(self.path_out_abDataFromXbox)
             self._af_from_xbox_node = root.get_child(self.path_out_afDataFromXbox)
+            # CODESYS rejects a write of another size with BadOutOfRange, which
+            # doesn't say which array is wrong; check them once per session instead.
+            _check_size(self._ab_from_xbox_node.read_value(), "abDataFromXbox", AB_FROM_XBOX_LEN)
+            _check_size(self._af_from_xbox_node.read_value(), "afDataFromXbox", AF_FROM_XBOX_LEN)
         except Exception as e:  # noqa: BLE001  # any I/O error must not stop the gateway
-            # Also closes the session if connect() worked but the browse failed.
+            # Also closes the session if connect() worked but the browse or check failed.
             self._drop_link(e)
             return False
-        self._link_down = False
-        log.info("Connected to PLC at %s", self.url)
+        if self._failure is None:  # during an outage, exchange() logs the recovery
+            log.info("Connected to PLC at %s", self.url)
         return True
 
     def disconnect(self) -> None:
@@ -107,9 +139,11 @@ class CodesysOpcUa:
     ) -> list[bool]:
         """Write abDataFromXbox and afDataFromXbox, and return abDataToXbox.
 
-        ``ab_from_xbox`` must hold 14 and ``af_from_xbox`` 10 values (raises
-        ValueError otherwise). While the PLC is unreachable nothing is written
-        and the last abDataToXbox read is returned.
+        ``ab_from_xbox`` must hold AB_FROM_XBOX_LEN and ``af_from_xbox``
+        AF_FROM_XBOX_LEN values (raises ValueError otherwise); the toggle
+        element, if any, is overwritten. While no
+        exchange works (PLC unreachable, array sizes on the PLC wrong, ...)
+        nothing is written and the last abDataToXbox read is returned.
         """
         ab_from_xbox = [bool(b) for b in ab_from_xbox]
         af_from_xbox = [float(f) for f in af_from_xbox]
@@ -121,19 +155,18 @@ class CodesysOpcUa:
             raise ValueError(
                 f"afDataFromXbox needs {AF_FROM_XBOX_LEN} values, got {len(af_from_xbox)}"
             )
+        if self.toggle_index is not None:
+            # From the clock, not per write, so a slow or irregular cycle can't stall it.
+            ab_from_xbox[self.toggle_index] = int(self._clock() // TOGGLE_PERIOD_S) % 2 == 1
 
         if self._client is None and (
-            monotonic() < self._retry_at or not self.connect()
+            self._clock() < self._retry_at or not self.connect()
         ):
             return list(self._ab_to_xbox)
         try:
-            ab_to_xbox = [bool(b) for b in self._ab_to_xbox_node.read_value()]
-            if len(ab_to_xbox) != AB_TO_XBOX_LEN:
-                raise ValueError(
-                    f"abDataToXbox has {len(ab_to_xbox)} elements, "
-                    f"expected {AB_TO_XBOX_LEN}"
-                )
-            self._ab_to_xbox = ab_to_xbox
+            value = self._ab_to_xbox_node.read_value()
+            _check_size(value, "abDataToXbox", AB_TO_XBOX_LEN)
+            ab_to_xbox = [bool(b) for b in value]
             # Both arrays in one write request, so the PLC sees them in the same cycle.
             self._client.write_values(
                 [self._ab_from_xbox_node, self._af_from_xbox_node],
@@ -144,18 +177,25 @@ class CodesysOpcUa:
             )
         except Exception as e:  # noqa: BLE001  # any I/O error must not stop the gateway
             self._drop_link(e)
+            return list(self._ab_to_xbox)
+        self._ab_to_xbox = ab_to_xbox
+        if self._failure is not None:
+            self._failure = None
+            log.info("Exchange with PLC at %s works again", self.url)
         return list(self._ab_to_xbox)
 
     def _drop_link(self, error: Exception) -> None:
-        """Close the session and schedule the next connect attempt; log only the first failure."""
+        """Close the session and schedule the next connect attempt. Logs the first
+        failure of an outage and every change of its reason, not every retry."""
         self.disconnect()
-        self._retry_at = monotonic() + self.retry_interval
-        if not self._link_down:
-            self._link_down = True
+        self._retry_at = self._clock() + self.retry_interval
+        reason = str(error) or type(error).__name__  # asyncua errors often have no text
+        if reason != self._failure:
+            self._failure = reason
             log.warning(
-                "PLC at %s unreachable (%s), retrying every %.1f s",
+                "Exchange with PLC at %s failed (%s), retrying every %.1f s",
                 self.url,
-                str(error) or type(error).__name__,  # asyncua errors often have no text
+                reason,
                 self.retry_interval,
             )
 

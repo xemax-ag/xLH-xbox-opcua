@@ -5,14 +5,16 @@
 
 [gateway]
 auto_online = false  # true = go online as soon as the app starts
+cycle_ms = 20  # exchange the arrays with the PLC every cycle_ms milliseconds
 
 [plc]  # CODESYS OPC UA server
+#ip = "127.0.0.1"
 ip = "192.168.1.151"
 port = 4840
 # Browse paths from the root node to the three array variables,
 # one "<namespace index>:<browse name>" entry per level.
 # in = read from the PLC (PLC -> Xbox), out = written to the PLC (Xbox -> PLC).
-path_in_abDataToXbox = [  # abDataToXbox: ARRAY[0..1] OF BOOL;
+path_in_abDataToXbox = [  # abDataToXbox: ARRAY[0..7] OF BOOL;
     "0:Objects",
     "2:DeviceSet",
     "4:CODESYS Control for Raspberry Pi 64 SL",
@@ -23,7 +25,7 @@ path_in_abDataToXbox = [  # abDataToXbox: ARRAY[0..1] OF BOOL;
     "4:xbox",
     "4:abDataToXbox",
 ]
-path_out_abDataFromXbox = [  # abDataFromXbox: ARRAY[0..13] OF BOOL;
+path_out_abDataFromXbox = [  # abDataFromXbox: ARRAY[0..15] OF BOOL;
     "0:Objects",
     "2:DeviceSet",
     "4:CODESYS Control for Raspberry Pi 64 SL",
@@ -34,7 +36,7 @@ path_out_abDataFromXbox = [  # abDataFromXbox: ARRAY[0..13] OF BOOL;
     "4:xbox",
     "4:abDataFromXbox",
 ]
-path_out_afDataFromXbox = [  # afDataFromXbox: ARRAY[0..9] OF LREAL;
+path_out_afDataFromXbox = [  # afDataFromXbox: ARRAY[0..7] OF LREAL;
     "0:Objects",
     "2:DeviceSet",
     "4:CODESYS Control for Raspberry Pi 64 SL",
@@ -45,3 +47,37 @@ path_out_afDataFromXbox = [  # afDataFromXbox: ARRAY[0..9] OF LREAL;
     "4:xbox",
     "4:afDataFromXbox",
 ]
+
+# Which controller value goes into which array element: <name> = <index>.
+# Names as printed by `python src/xbox_controller.py` (evdev names, first alias):
+# A/B = BTN_A/BTN_B, X/Y = BTN_NORTH/BTN_WEST (check which is which with `evtest`),
+# sticks ABS_X/ABS_Y (left) and ABS_RX/ABS_RY (right), triggers ABS_Z/ABS_RZ,
+# d-pad ABS_HAT0X/ABS_HAT0Y. Each index at most once; unmapped elements stay FALSE / 0.0.
+# Special name: toggle = flips every 0.5 s while the gateway writes (a watchdog
+# for the PLC).
+[mapping.out_abDataFromXbox]  # buttons, index 0..15
+BTN_A = 0
+BTN_B = 1
+BTN_NORTH = 2
+BTN_WEST = 3
+BTN_TL = 4
+BTN_TR = 5
+BTN_SELECT = 6
+BTN_START = 7
+BTN_MODE = 8
+BTN_THUMBL = 9
+BTN_THUMBR = 10
+toggle = 15
+
+[mapping.out_afDataFromXbox]  # axes, index 0..7; sticks and d-pad -1..1 (up and left = -1), triggers 0..1
+ABS_X = 0
+ABS_Y = 1
+ABS_RX = 2
+ABS_RY = 3
+ABS_Z = 4
+ABS_RZ = 5
+ABS_HAT0X = 6
+ABS_HAT0Y = 7
+
+[mapping.in_abDataToXbox]  # index 0..7
+rumble = 0  # the controller rumbles while this element is TRUE

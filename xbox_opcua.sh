@@ -1,3 +1,3 @@
 #!/bin/bash
-cd /home/xlh/xemax/grove
-.venv/bin/python grove.py
+cd /home/xlh/xemax/xbox_opcua
+.venv/bin/python src/main.py

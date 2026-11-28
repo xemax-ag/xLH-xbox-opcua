@@ -8,10 +8,15 @@ readme = "README.md"
 dependencies = [
     "asyncua>=2.1.0",
     "cryptography>=50.0.2",
-    "pydantic>=2.14.4",
+    "evdev>=2.0.0",
 ]
 
 [tool.pytest.ini_options]
-pythonpath = "."
+pythonpath = [".", "src"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
 
 

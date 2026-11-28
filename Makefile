@@ -3,6 +3,12 @@ USER=xlh
 PASSWORD=xlh
 SERVICE=xlh_xbox_opcua.service
 
+run:
+	bash xbox_opcua.sh
+
+controllers:
+	uv run python src/xbox_controller.py --list
+
 build:
 	sudo rm -rf .venv && sudo rm -rf uv.lock && uv sync
 
@@ -37,18 +43,16 @@ log_all:
 	journalctl -f
 
 ssh_dev: ssh_upload
-	 sshpass -p "${PASSWORD}" ssh "${USER}@${HOST}" "$(MAKE) -C ~/xemax/grove restart"
+	 sshpass -p "${PASSWORD}" ssh "${USER}@${HOST}" "$(MAKE) -C ~/xemax/xbox_opcua restart"
 
 ssh_upload:
 	sshpass -p "${PASSWORD}" rsync -av --delete -e "ssh -o StrictHostKeyChecking=no" \
 		--exclude .venv \
 		--exclude .idea \
+		--exclude .git \
 		--exclude codesys \
-		--exclude misc \
 		--exclude uv.lock \
-		--exclude .python-version \
-		--exclude pyproject.toml \
-		./ ${USER}@${HOST}:xemax/grove
+		./ ${USER}@${HOST}:xemax/xbox_opcua
 
 # files copied from Windows carry their «downloaded from the internet» mark as file:Zone.Identifier
 zone:
