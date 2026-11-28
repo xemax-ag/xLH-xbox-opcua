@@ -9,6 +9,10 @@ run:
 controllers:
 	uv run python src/xbox_controller.py --list
 
+# trace axis events and check kernel vs. reader after each stick release
+trace:
+	uv run python tools/trace_axes.py
+
 build:
 	sudo rm -rf .venv && sudo rm -rf uv.lock && uv sync
 

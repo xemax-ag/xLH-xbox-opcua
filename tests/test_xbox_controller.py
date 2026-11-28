@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from contextlib import suppress
+from typing import NamedTuple
 
 from evdev import AbsInfo, EvdevError, InputEvent, ecodes
 
@@ -19,12 +20,26 @@ def ev(type_, code, value):
     return InputEvent(0, 0, type_, code, value)
 
 
+class Lost(NamedTuple):
+    """An event the reader never gets (e.g. kernel queue overflow); like any
+    event it still changes what the device reports when asked."""
+
+    event: InputEvent
+
+
+class Pause(NamedTuple):
+    """The device stays quiet this many seconds before its next event."""
+
+    seconds: float
+
+
 class FakeDevice:
     """Stands in for evdev.InputDevice: two buttons, one stick axis, one trigger.
 
-    After its events it either stays connected ("wait"), raises the OSError
-    a real device raises when it is unplugged ("unplug"), or raises an
-    unexpected error ("crash").
+    Like the kernel, every event it delivers (or loses, see Lost) also changes
+    what active_keys() and absinfo() report. After its events it either stays
+    connected ("wait"), raises the OSError a real device raises when it is
+    unplugged ("unplug"), or raises an unexpected error ("crash").
     """
 
     name = "Fake Gamepad"
@@ -59,8 +74,24 @@ class FakeDevice:
     def absinfo(self, code):
         return self.abs[code]
 
+    def _apply(self, event):
+        if event.type == KEY:
+            if event.value and event.code not in self.active:
+                self.active.append(event.code)
+            elif not event.value and event.code in self.active:
+                self.active.remove(event.code)
+        elif event.type == ABS:
+            self.abs[event.code] = self.abs[event.code]._replace(value=event.value)
+
     async def _read(self):
         for event in self.events:
+            if isinstance(event, Pause):
+                await asyncio.sleep(event.seconds)
+                continue
+            if isinstance(event, Lost):
+                self._apply(event.event)
+                continue
+            self._apply(event)
             yield event
         if self.then == "unplug":
             await asyncio.sleep(0)  # a busy reconnect loop then fails the test instead of hanging it
@@ -315,9 +346,10 @@ def test_rumble_noop_when_disconnected_or_no_ff():
 def test_dropped_events_resync_state_from_device():
     # The kernel queue overflowed: the release of A and the return of the stick
     # were lost. Events up to the next SYN_REPORT are incomplete and ignored,
-    # then the state is re-read from the device (nothing held any more).
+    # then the state is re-read from the device (A and the stick released, B held).
     dev = FakeDevice([
         ev(KEY, BTN_SOUTH, 1), ev(ABS, ABS_X, 32767), ev(SYN, ecodes.SYN_REPORT, 0),
+        Lost(ev(KEY, BTN_SOUTH, 0)), Lost(ev(ABS, ABS_X, 0)), Lost(ev(SYN, ecodes.SYN_REPORT, 0)),
         ev(SYN, ecodes.SYN_DROPPED, 0),
         ev(KEY, BTN_EAST, 1),  # partial packet, must be ignored
         ev(SYN, ecodes.SYN_REPORT, 0),
@@ -329,8 +361,94 @@ def test_dropped_events_resync_state_from_device():
         task = asyncio.create_task(pad.run())
         await asyncio.sleep(0.01)
         assert pad.connected
+        assert pad.state == dict(NEUTRAL, BTN_B=True)
+        # B comes from the re-read (in device order, after A), not from its event.
+        assert changes == [
+            ("BTN_A", True), ("ABS_X", 1.0),
+            ("BTN_A", False), ("BTN_B", True), ("ABS_X", 0.0),
+        ]
+        await cancel(task)
+
+    asyncio.run(scenario())
+
+
+def test_cyclic_resync_corrects_lost_events_and_logs_once(caplog):
+    # A stick flicked fast: its return to center and the release of A never
+    # arrive as events, but the device reports them; the next resync fixes both.
+    dev = FakeDevice([
+        ev(KEY, BTN_SOUTH, 1), ev(ABS, ABS_X, 32767), ev(SYN, ecodes.SYN_REPORT, 0),
+        Lost(ev(KEY, BTN_SOUTH, 0)), Lost(ev(ABS, ABS_X, 0)), Lost(ev(SYN, ecodes.SYN_REPORT, 0)),
+    ])
+    changes = []
+
+    async def scenario():
+        pad = XboxController(
+            lambda n, v: changes.append((n, v)), find_device=lambda: dev, resync_interval=0.01
+        )
+        task = asyncio.create_task(pad.run())
+        await asyncio.sleep(0.05)
+        assert pad.connected
         assert pad.state == NEUTRAL
-        assert changes == [("BTN_A", True), ("ABS_X", 1.0), ("BTN_A", False), ("ABS_X", 0.0)]
+        await cancel(task)
+
+    asyncio.run(scenario())
+    assert changes == [("BTN_A", True), ("ABS_X", 1.0), ("BTN_A", False), ("ABS_X", 0.0)]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == ["BTN_A was True, the controller reports False: event lost, corrected"]
+
+
+def test_cyclic_resync_changes_nothing_without_lost_events(caplog):
+    dev = FakeDevice([
+        ev(KEY, BTN_SOUTH, 1), ev(ABS, ABS_X, 20000), ev(ABS, ABS_Z, 128),
+        ev(SYN, ecodes.SYN_REPORT, 0),
+    ])
+    changes = []
+
+    async def scenario():
+        pad = XboxController(
+            lambda n, v: changes.append((n, v)), find_device=lambda: dev, resync_interval=0.005
+        )
+        task = asyncio.create_task(pad.run())
+        await asyncio.sleep(0.05)  # ~10 resyncs
+        await cancel(task)
+
+    asyncio.run(scenario())
+    assert changes == [
+        ("BTN_A", True), ("ABS_X", 0.61), ("ABS_Z", 0.502),  # the events
+        ("BTN_A", False), ("ABS_X", 0.0), ("ABS_Z", 0.0),  # the reset on cancel
+    ]
+    assert "event lost" not in caplog.text
+
+
+def test_value_differing_at_one_resync_only_is_not_corrected(caplog):
+    # The kernel updates a value a moment before its event can be read. A resync
+    # in between must not call that a lost event: the event is on its way.
+    dev = FakeDevice([
+        Lost(ev(ABS, ABS_X, 32767)),  # the device already reports it ...
+        Pause(0.07),  # ... over one resync (at 0.05) ...
+        ev(ABS, ABS_X, 32767), ev(SYN, ecodes.SYN_REPORT, 0),  # ... then it arrives
+    ])
+
+    async def scenario():
+        pad = XboxController(find_device=lambda: dev, resync_interval=0.05)
+        task = asyncio.create_task(pad.run())
+        await asyncio.sleep(0.15)
+        assert pad.state["ABS_X"] == 1.0
+        await cancel(task)
+
+    asyncio.run(scenario())
+    assert "event lost" not in caplog.text
+
+
+def test_event_after_many_resyncs_is_not_lost():
+    # The read waiting for the next event must survive every resync timeout.
+    dev = FakeDevice([Pause(0.05), ev(KEY, BTN_SOUTH, 1), ev(SYN, ecodes.SYN_REPORT, 0)])
+
+    async def scenario():
+        pad = XboxController(find_device=lambda: dev, resync_interval=0.005)
+        task = asyncio.create_task(pad.run())
+        await asyncio.sleep(0.1)
+        assert pad.state["BTN_A"] is True
         await cancel(task)
 
     asyncio.run(scenario())

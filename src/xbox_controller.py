@@ -8,6 +8,11 @@ dropped Bluetooth link. Other tasks read ``connected`` and ``state`` at any
 time. While no controller is connected every value is neutral (buttons False,
 axes 0.0), so a stick held when the link drops never stays deflected.
 
+Besides the events, every value is re-read from the device every
+RESYNC_INTERVAL_S (cyclic update), so a lost event (e.g. the return of a stick
+moved very fast) can't leave a value stuck: a value that still differs at the
+next re-read is corrected (within 2 x RESYNC_INTERVAL_S) and logged.
+
 Works with Xbox 360 / One / Series controllers over USB (xpad driver) or
 Bluetooth (xpadneo recommended), and with XInput pads like the Logitech F710.
 
@@ -18,12 +23,14 @@ Debug:  sudo apt install evtest
 import asyncio
 import logging
 from collections.abc import Callable, Iterator
+from time import monotonic
 
 from evdev import EvdevError, InputDevice, ecodes, ff, list_devices
 
 log = logging.getLogger(__name__)
 
 DEADZONE = 0.10  # ignore stick noise below 10%
+RESYNC_INTERVAL_S = 0.1  # re-read every value from the device this often
 
 Value = bool | float  # buttons: pressed; axes: -1..1 (sticks, d-pad) or 0..1 (triggers)
 
@@ -79,8 +86,8 @@ class XboxController:
 
     ``state`` maps evdev names ("BTN_A", "ABS_X"; first alias for aliased codes)
     to their values. ``on_change(name, value)`` is called for every value an
-    event or a disconnect changes, not for the values read on connect; an
-    exception it raises is logged and does not stop the reader.
+    event, a resync or a disconnect changes, not for the values read on
+    connect; an exception it raises is logged and does not stop the reader.
     Buttons such as X/Y show up as BTN_NORTH/BTN_WEST; check which is which with `evtest`.
     """
 
@@ -90,14 +97,18 @@ class XboxController:
         *,
         find_device: Callable[[], InputDevice | None] = find_controller,
         retry_interval: float = 2.0,
+        resync_interval: float = RESYNC_INTERVAL_S,
     ) -> None:
         self.on_change = on_change
         self.find_device = find_device
         self.retry_interval = retry_interval  # seconds between searches / after a drop
+        self.resync_interval = resync_interval  # seconds between re-reads of every value
         self._dev: InputDevice | None = None
         self._state: dict[str, Value] = {}
         self._ff_id: int | None = None  # force-feedback slot of the open device
         self._ff_failed = False  # a rumble failure on the open device was logged
+        self._resync_logged = False  # a resync correction on the open device was logged
+        self._suspects: dict[str, Value] = {}  # values that differed at the last resync
 
     @property
     def connected(self) -> bool:
@@ -162,30 +173,12 @@ class XboxController:
                 continue
             searching_logged = False
             self._dev = dev
+            self._resync_logged = False
+            self._suspects = {}
             try:
                 self._state = self._read_all(dev)
                 log.info("Connected: %s (%s)", dev.name, dev.path)
-                # The kernel queue overflowed (event loop stalled): events up to the
-                # next SYN_REPORT are incomplete, then re-read the device, since a
-                # lost release would otherwise stay in the state.
-                dropped = False
-                async for event in dev.async_read_loop():
-                    if event.type == ecodes.EV_SYN:
-                        if event.code == ecodes.SYN_DROPPED:
-                            dropped = True
-                        elif event.code == ecodes.SYN_REPORT and dropped:
-                            dropped = False
-                            for name, value in self._read_all(dev).items():
-                                self._set(name, value)
-                    elif dropped:
-                        pass
-                    elif event.type == ecodes.EV_KEY:
-                        # Includes KEY_* codes too (e.g. the Series X|S Share button).
-                        name = name_of(ecodes.bytype[ecodes.EV_KEY], event.code)
-                        self._set(name, event.value != 0)  # 1 = press, 2 = autorepeat
-                    elif event.type == ecodes.EV_ABS:
-                        name = name_of(ecodes.ABS, event.code)
-                        self._set(name, normalize(dev, event.code, event.value))
+                await self._read_events(dev)
             except OSError:  # unplugged / Bluetooth dropped
                 log.info("Controller disconnected")
             except Exception:  # noqa: BLE001  # a reader that stops for good is worse
@@ -194,6 +187,84 @@ class XboxController:
                 self._close()
             # A stale device node can fail again at once; don't spin on it.
             await asyncio.sleep(self.retry_interval)
+
+    async def _read_events(self, dev: InputDevice) -> None:
+        """Apply the events of ``dev`` to the state until reading it fails.
+
+        Whenever every event read so far is applied and none is waiting, and
+        resync_interval has passed since the last time, every value is re-read
+        from the device (cyclic update, see _resync).
+        """
+        events = dev.async_read_loop()
+        next_event = None  # future of the next event, kept across resyncs
+        resync_at = monotonic() + self.resync_interval
+        # The kernel queue overflowed (event loop stalled): events up to the
+        # next SYN_REPORT are incomplete, then re-read the device, since a
+        # lost release would otherwise stay in the state.
+        dropped = False
+        try:
+            while True:
+                if next_event is None:
+                    next_event = asyncio.ensure_future(anext(events))
+                if not next_event.done():
+                    # asyncio.wait, unlike wait_for, leaves the read running on a
+                    # timeout, so no event is lost. It also lets the loop poll the
+                    # device first, so queued events win over the resync.
+                    timeout = max(0.0, resync_at - monotonic())
+                    await asyncio.wait({next_event}, timeout=timeout)
+                    if not next_event.done():
+                        self._resync(dev)
+                        resync_at = monotonic() + self.resync_interval
+                        continue
+                # A read batch is applied without awaiting between its events,
+                # so other tasks never see half of a report.
+                event = next_event.result()
+                next_event = None
+                if event.type == ecodes.EV_SYN:
+                    if event.code == ecodes.SYN_DROPPED:
+                        dropped = True
+                    elif event.code == ecodes.SYN_REPORT and dropped:
+                        dropped = False
+                        for name, value in self._read_all(dev).items():
+                            self._set(name, value)
+                elif dropped:
+                    pass
+                elif event.type == ecodes.EV_KEY:
+                    # Includes KEY_* codes too (e.g. the Series X|S Share button).
+                    name = name_of(ecodes.bytype[ecodes.EV_KEY], event.code)
+                    self._set(name, event.value != 0)  # 1 = press, 2 = autorepeat
+                elif event.type == ecodes.EV_ABS:
+                    name = name_of(ecodes.ABS, event.code)
+                    self._set(name, normalize(dev, event.code, event.value))
+        finally:  # also on cancellation; the device is closed right after
+            if next_event is not None:
+                next_event.cancel()
+
+    def _resync(self, dev: InputDevice) -> None:
+        """Re-read every value from ``dev``; correct (and log) those that differ
+        with the same device value at two resyncs in a row.
+
+        The kernel updates a value a moment before its event can be read, so a
+        value that differs once may still be on its way; a lost one still
+        differs at the next resync.
+        """
+        suspects = {}
+        for name, value in self._read_all(dev).items():
+            old = self._state.get(name)
+            if old == value:
+                continue
+            if self._suspects.get(name) != value:
+                suspects[name] = value  # check again at the next resync
+                continue
+            # Logged once per connection, so a recurring loss can't flood the log.
+            level = logging.DEBUG if self._resync_logged else logging.WARNING
+            self._resync_logged = True
+            log.log(
+                level, "%s was %r, the controller reports %r: event lost, corrected",
+                name, old, value,
+            )
+            self._set(name, value)
+        self._suspects = suspects
 
     def _read_all(self, dev: InputDevice) -> dict[str, Value]:
         """Return the current value of every button and axis the device reports."""
