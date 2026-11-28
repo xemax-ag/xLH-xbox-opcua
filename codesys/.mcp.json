@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "codesys-ide": {
+      "command": "C:\\Program Files\\CODESYS 3.5.22.10\\CODESYS\\CODESYS MCP Server\\1.1.0.0\\CodesysMCPBridge\\CodesysMCPBridge.exe",
+      "args": []
+    }
+  }
+}

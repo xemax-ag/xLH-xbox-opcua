@@ -1,0 +1,17 @@
+[project]
+name = "xLH-xbox-opcua"
+version = "0.1.0"
+description = "-"
+authors = [{ name = "Pascal Helfenstein", email = "pascal.helfenstein@xemax.ch" }]
+requires-python = ">=3.13"
+readme = "README.md"
+dependencies = [
+    "asyncua>=2.1.0",
+    "cryptography>=50.0.2",
+    "pydantic>=2.14.4",
+]
+
+[tool.pytest.ini_options]
+pythonpath = "."
+
+
