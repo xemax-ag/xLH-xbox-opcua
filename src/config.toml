@@ -4,12 +4,13 @@
 # Every key is required and unknown keys are rejected (see Settings in models.py).
 
 [gateway]
-auto_online = false  # true = go online as soon as the app starts
-cycle_ms = 20  # exchange the arrays with the PLC every cycle_ms milliseconds
+auto_online = true  # true = go online as soon as the app starts
+cycle_ms = 20  # pause after each exchange with the PLC; >= the PLC task cycle, < 500 with toggle
+queue_maxsize = 30  # writes that may wait (one per button press/release); more = resend the current state
 
 [plc]  # CODESYS OPC UA server
-#ip = "127.0.0.1"
-ip = "192.168.1.151"
+ip = "127.0.0.1"
+#ip = "192.168.1.151"
 port = 4840
 # Browse paths from the root node to the three array variables,
 # one "<namespace index>:<browse name>" entry per level.

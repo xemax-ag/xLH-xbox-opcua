@@ -2,10 +2,17 @@
 """Xbox controller <-> CODESYS PLC gateway.
 
 Runs the controller reader (asyncio task) and the PLC exchange side by side.
-Every ``cycle_ms`` the gateway writes the controller state to abDataFromXbox /
-afDataFromXbox and reads abDataToXbox, as mapped in the [mapping.*] tables of
-config.toml. The controller rumbles while the PLC sets the mapped rumble
-element; it stops when the element turns FALSE or the PLC link drops.
+The gateway writes the controller values to abDataFromXbox / afDataFromXbox
+and reads abDataToXbox, as mapped in the [mapping.*] tables of config.toml,
+then pauses ``cycle_ms`` before the next exchange; so every value written stays
+on the PLC at least that long, even after a slow exchange. The reader passes every change through a MessageQueue, and each
+write takes the next batch of it, so a tap shorter than a cycle still reaches
+the PLC as a press in one write and a release in the next. While the PLC link
+is down the queue is dropped: the PLC never gets a stale press after an
+outage, and the first write after it has the current controller state. The
+same happens when more than ``queue_maxsize`` writes wait (exchanges stalled).
+The controller rumbles while the PLC sets the mapped rumble element; it stops
+when the element turns FALSE or the PLC link drops.
 A ``toggle`` entry makes that abDataFromXbox element flip every TOGGLE_PERIOD_S
 (set by CodesysOpcUa), so the PLC can tell when the gateway stops writing.
 
@@ -27,12 +34,11 @@ from time import monotonic
 from evdev import ecodes
 
 from codesys_opcua import AB_FROM_XBOX_LEN, AF_FROM_XBOX_LEN, CodesysOpcUa
-from models import MappingSettings, PlcSettings, Settings, default_config_path
-from xbox_controller import XboxController
+from message_queue import MessageQueue
+from models import TOGGLE, MappingSettings, PlcSettings, Settings, default_config_path
+from xbox_controller import Value, XboxController
 
 log = logging.getLogger(__name__)
-
-TOGGLE = "toggle"  # pseudo-button: flips every TOGGLE_PERIOD_S, set by CodesysOpcUa
 
 # While rumble is requested, each effect lasts RUMBLE_MS and is restarted every
 # RUMBLE_REFRESH_S. A restart also covers a controller that reconnected, and the
@@ -111,11 +117,16 @@ def create_plc(plc: PlcSettings, io: IoMap) -> CodesysOpcUa:
 
 
 class Gateway:
-    """Exchanges the controller state with the PLC every ``cycle_s`` seconds."""
+    """Exchanges the controller values with the PLC, pausing ``cycle_s``
+    seconds after each exchange.
+
+    ``queue`` must be the one the pad's on_change feeds.
+    """
 
     def __init__(
         self,
         pad: XboxController,
+        queue: MessageQueue,
         plc: CodesysOpcUa,
         io: IoMap,
         cycle_s: float,
@@ -123,36 +134,53 @@ class Gateway:
         clock: Callable[[], float] = monotonic,
     ) -> None:
         self.pad = pad
+        self.queue = queue
         self.plc = plc
         self.io = io
         self.cycle_s = cycle_s
         self._clock = clock
         self._rumble_started: float | None = None  # clock() of the last rumble(); None = off
+        self._values: dict[str, Value] = {}  # controller values as sent to the PLC
+        self._synced = False  # _values has been taken from the pad at least once
 
     def outputs(self) -> tuple[list[bool], list[float]]:
-        """abDataFromXbox and afDataFromXbox from the current controller state."""
-        state = self.pad.state
+        """abDataFromXbox and afDataFromXbox from the values for the next write."""
+        values = self._values
         ab = [False] * AB_FROM_XBOX_LEN
         for name, index in self.io.buttons.items():
-            ab[index] = bool(state.get(name, False))
+            ab[index] = bool(values.get(name, False))
         af = [0.0] * AF_FROM_XBOX_LEN
         for name, index in self.io.axes.items():
-            af[index] = float(state.get(name, 0.0))
+            af[index] = float(values.get(name, 0.0))
         return ab, af
 
     async def step(self) -> None:
         """One exchange with the PLC, then apply abDataToXbox."""
+        if self._synced and self.plc.connected and not self.queue.overflowed:
+            self._values.update(self.queue.take_batch())
+        else:
+            # Nothing queued may reach the PLC after an outage, and after an
+            # overflow the queue is incomplete; start over from the pad.
+            # No await in between, so no change falls between the two.
+            self.queue.clear()
+            self._values = self.pad.state
+            self._synced = True
         ab, af = self.outputs()
         ab_to_xbox = await asyncio.to_thread(self.plc.exchange, ab, af)
         # While the link is down exchange() returns the last values read; don't act on them.
         self._set_rumble(self.plc.connected and ab_to_xbox[self.io.rumble])
 
     async def run(self) -> None:
-        """Exchange every cycle_s until cancelled."""
+        """Exchange until cancelled, pausing cycle_s after each exchange.
+
+        The pause counts from the end of an exchange, not from its start: the
+        next write then comes at least cycle_s after this one, so a PLC task
+        with that cycle sees each press and each release, also when an
+        exchange took longer than a cycle.
+        """
         while True:
-            started = monotonic()
             await self.step()
-            await asyncio.sleep(max(0.0, self.cycle_s - (monotonic() - started)))
+            await asyncio.sleep(self.cycle_s)
 
     def _set_rumble(self, on: bool) -> None:
         now = self._clock()
@@ -190,8 +218,9 @@ def main() -> None:
         sys.exit(f"{path}: {e}")
 
     plc = create_plc(settings.plc, io)
-    pad = XboxController()
-    gateway = Gateway(pad, plc, io, settings.gateway.cycle_ms / 1000)
+    queue = MessageQueue(settings.gateway.queue_maxsize)
+    pad = XboxController(queue.put)
+    gateway = Gateway(pad, queue, plc, io, settings.gateway.cycle_ms / 1000)
     log.info("Gateway to %s, cycle %d ms", plc.url, settings.gateway.cycle_ms)
     try:
         asyncio.run(_serve(pad, gateway))

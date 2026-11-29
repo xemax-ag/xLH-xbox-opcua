@@ -21,6 +21,8 @@ _BROWSE_NAME = re.compile(r"\d+:.+")
 # A name in a [mapping.*] table; to_toml writes it as a bare TOML key.
 _MAP_NAME = re.compile(r"[A-Za-z0-9_]+")
 
+TOGGLE = "toggle"  # pseudo-button: flips every TOGGLE_PERIOD_S, set by CodesysOpcUa
+
 # config.toml as written by Settings.to_toml; the shipped file is exactly this text.
 _TEMPLATE = """\
 # Xbox <-> CODESYS gateway settings, read at startup by Settings.from_toml and
@@ -30,7 +32,8 @@ _TEMPLATE = """\
 
 [gateway]
 auto_online = {auto_online}  # true = go online as soon as the app starts
-cycle_ms = {cycle_ms}  # exchange the arrays with the PLC every cycle_ms milliseconds
+cycle_ms = {cycle_ms}  # pause after each exchange with the PLC; >= the PLC task cycle, < {toggle_ms} with toggle
+queue_maxsize = {queue_maxsize}  # writes that may wait (one per button press/release); more = resend the current state
 
 [plc]  # CODESYS OPC UA server
 ip = {ip}
@@ -162,11 +165,13 @@ class GatewaySettings:
     """[gateway] section: behaviour of the gateway app itself."""
 
     auto_online: bool  # go online as soon as the app starts
-    cycle_ms: int  # period of the exchange with the PLC, >= 1
+    cycle_ms: int  # pause after each exchange with the PLC, >= 1
+    queue_maxsize: int  # writes that may wait in the MessageQueue, >= 1
 
     def __post_init__(self) -> None:
         _check_bool(self.auto_online, "[gateway] auto_online")
         _check_int(self.cycle_ms, "[gateway] cycle_ms", 1)
+        _check_int(self.queue_maxsize, "[gateway] queue_maxsize", 1)
 
     @classmethod
     def from_dict(cls, data: object) -> "GatewaySettings":
@@ -218,7 +223,7 @@ class MappingSettings:
     the controller reader reports is checked by main.build_io_map (needs evdev).
     """
 
-    # Button name (or "toggle") -> abDataFromXbox index.
+    # Button name (or TOGGLE) -> abDataFromXbox index.
     out_abDataFromXbox: dict[str, int]
     # Axis name -> afDataFromXbox index.
     out_afDataFromXbox: dict[str, int]
@@ -251,6 +256,14 @@ class Settings:
         _check_type(self.gateway, GatewaySettings, "[gateway]")
         _check_type(self.plc, PlcSettings, "[plc]")
         _check_type(self.mapping, MappingSettings, "[mapping]")
+        toggle_ms = round(TOGGLE_PERIOD_S * 1000)
+        if TOGGLE in self.mapping.out_abDataFromXbox and self.gateway.cycle_ms >= toggle_ms:
+            # Written less often than it flips, the bit can skip a flip or keep
+            # the same value in every write, and the PLC watchdog would trip.
+            raise ConfigError(
+                f"[gateway] cycle_ms must be below {toggle_ms} while {TOGGLE} is mapped "
+                f"(it flips every {toggle_ms} ms), got {self.gateway.cycle_ms}"
+            )
 
     @classmethod
     def from_dict(cls, data: object) -> "Settings":
@@ -274,7 +287,9 @@ class Settings:
         text = _TEMPLATE.format(
             auto_online="true" if self.gateway.auto_online else "false",
             cycle_ms=self.gateway.cycle_ms,
+            queue_maxsize=self.gateway.queue_maxsize,
             toggle_period=f"{TOGGLE_PERIOD_S:g}",
+            toggle_ms=round(TOGGLE_PERIOD_S * 1000),
             ab_to_last=AB_TO_XBOX_LEN - 1,
             ab_from_last=AB_FROM_XBOX_LEN - 1,
             af_from_last=AF_FROM_XBOX_LEN - 1,

@@ -5,7 +5,7 @@ import tomllib
 
 import pytest
 
-from codesys_opcua import AB_FROM_XBOX_LEN, AB_TO_XBOX_LEN, AF_FROM_XBOX_LEN
+from codesys_opcua import AB_FROM_XBOX_LEN, AB_TO_XBOX_LEN, AF_FROM_XBOX_LEN, TOGGLE_PERIOD_S
 from models import ConfigError, InAbDataToXboxMapping, MappingSettings, Settings, default_config_path
 
 
@@ -30,6 +30,7 @@ def test_shipped_config_is_valid_and_written_back_unchanged(tmp_path):
 def test_from_toml_reads_the_values():
     s = Settings.from_toml(default_config_path())
     assert s.gateway.cycle_ms == 20
+    assert s.gateway.queue_maxsize == 10
     assert s.plc.port == 4840
     assert s.plc.path_in_abDataToXbox[-1] == "4:abDataToXbox"
     assert s.mapping.out_abDataFromXbox["BTN_A"] == 0
@@ -57,6 +58,7 @@ def test_to_toml_writes_mapping_that_reads_back(tmp_path):
         (lambda d: d.update(extra={}), "extra"),
         (lambda d: d["gateway"].update(auto_onlin=True), r"\[gateway\].*auto_onlin"),
         (lambda d: d["plc"].pop("port"), r"\[plc\].*port"),
+        (lambda d: d["gateway"].pop("queue_maxsize"), r"\[gateway\].*queue_maxsize"),
         (lambda d: d.pop("mapping"), "mapping"),
         (lambda d: d["mapping"]["in_abDataToXbox"].update(rumbel=1), "rumbel"),
         (lambda d: d["mapping"].pop("out_afDataFromXbox"), "out_afDataFromXbox"),
@@ -79,6 +81,9 @@ def test_unknown_missing_or_misplaced_key_is_rejected(change, match):
         ("gateway", "cycle_ms", -5),
         ("gateway", "cycle_ms", True),  # bool is not an int here
         ("gateway", "cycle_ms", 20.0),
+        ("gateway", "queue_maxsize", 0),
+        ("gateway", "queue_maxsize", True),
+        ("gateway", "queue_maxsize", "10"),
         ("plc", "ip", 192),
         ("plc", "port", 0),
         ("plc", "port", 65536),
@@ -128,6 +133,32 @@ def test_mapping_name_must_be_a_bare_key():
     data = with_change(lambda d: d["mapping"]["out_abDataFromXbox"].update({"BTN A": 0}))
     with pytest.raises(ConfigError, match="BTN A"):
         Settings.from_dict(data)
+
+
+# --- cycle_ms against the toggle watchdog -------------------------------------
+
+TOGGLE_PERIOD_MS = round(TOGGLE_PERIOD_S * 1000)
+
+
+def test_cycle_too_slow_for_the_toggle_is_rejected():
+    # Written every TOGGLE_PERIOD_S or less often, the toggle bit can miss a
+    # flip or always be written with the same value: the PLC watchdog trips.
+    data = with_change(lambda d: d["gateway"].update(cycle_ms=TOGGLE_PERIOD_MS))
+    with pytest.raises(ConfigError, match="cycle_ms.*toggle"):
+        Settings.from_dict(data)
+
+
+def test_cycle_below_the_toggle_period_is_accepted():
+    data = with_change(lambda d: d["gateway"].update(cycle_ms=TOGGLE_PERIOD_MS - 1))
+    assert Settings.from_dict(data).gateway.cycle_ms == TOGGLE_PERIOD_MS - 1
+
+
+def test_slow_cycle_without_toggle_is_accepted():
+    def change(d):
+        d["gateway"]["cycle_ms"] = 2 * TOGGLE_PERIOD_MS
+        d["mapping"]["out_abDataFromXbox"].pop("toggle")
+
+    assert Settings.from_dict(with_change(change)).gateway.cycle_ms == 2 * TOGGLE_PERIOD_MS
 
 
 def test_direct_construction_is_validated_too():

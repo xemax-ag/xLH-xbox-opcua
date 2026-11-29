@@ -85,9 +85,11 @@ class XboxController:
     """Keeps the state of the first gamepad found up to date; run() as an asyncio task.
 
     ``state`` maps evdev names ("BTN_A", "ABS_X"; first alias for aliased codes)
-    to their values. ``on_change(name, value)`` is called for every value an
-    event, a resync or a disconnect changes, not for the values read on
-    connect; an exception it raises is logged and does not stop the reader.
+    to their values. ``on_change(name, value)`` is called for every value a
+    connect, an event, a resync or a disconnect changes; a name not reported
+    before counts as neutral, so the first connect reports only the buttons
+    held and the axes deflected. An exception it raises is logged and does
+    not stop the reader.
     Buttons such as X/Y show up as BTN_NORTH/BTN_WEST; check which is which with `evtest`.
     """
 
@@ -176,7 +178,7 @@ class XboxController:
             self._resync_logged = False
             self._suspects = {}
             try:
-                self._state = self._read_all(dev)
+                self._fill(dev)
                 log.info("Connected: %s (%s)", dev.name, dev.path)
                 await self._read_events(dev)
             except OSError:  # unplugged / Bluetooth dropped
@@ -277,6 +279,19 @@ class XboxController:
         for code in caps.get(ecodes.EV_ABS, []):
             state[name_of(ecodes.ABS, code)] = normalize(dev, code, dev.absinfo(code).value)
         return state
+
+    def _fill(self, dev: InputDevice) -> None:
+        """Take the values of a newly connected ``dev``. A value counts as a
+        change unless it is neutral and its name was not reported before, the
+        way a reader that takes a missing name as neutral sees it."""
+        values = self._read_all(dev)
+        # Names of a previous controller this one lacks; neutral since _close.
+        self._state = {n: v for n, v in self._state.items() if n in values}
+        for name, value in values.items():
+            if name in self._state or value:
+                self._set(name, value)
+            else:
+                self._state[name] = value
 
     def _set(self, name: str, value: Value) -> None:
         if name in self._state and self._state[name] == value:

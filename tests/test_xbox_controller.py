@@ -160,7 +160,30 @@ def test_state_filled_on_connect():
         await asyncio.sleep(0.01)
         assert pad.connected
         assert pad.state == {"BTN_A": True, "BTN_B": False, "ABS_X": 1.0, "ABS_Z": 0.0}
-        assert changes == []  # the fill does not call on_change
+        # A reader that takes a missing name as neutral sees only these change.
+        assert changes == [("BTN_A", True), ("ABS_X", 1.0)]
+        await cancel(task)
+
+    asyncio.run(scenario())
+
+
+def test_values_held_on_reconnect_call_on_change():
+    # A queue fed by on_change must learn that the stick is deflected again.
+    dev1 = FakeDevice(then="unplug", x=32767)
+    dev2 = FakeDevice(active=[BTN_SOUTH], x=32767)
+    devices = iter([dev1, dev2])
+    changes = []
+
+    async def scenario():
+        pad = XboxController(
+            lambda n, v: changes.append((n, v)),
+            find_device=lambda: next(devices, None),
+            retry_interval=0.01,
+        )
+        task = asyncio.create_task(pad.run())
+        await asyncio.sleep(0.05)
+        assert pad.connected  # dev2
+        assert changes == [("ABS_X", 1.0), ("ABS_X", 0.0), ("BTN_A", True), ("ABS_X", 1.0)]
         await cancel(task)
 
     asyncio.run(scenario())

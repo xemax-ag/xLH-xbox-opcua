@@ -56,6 +56,7 @@ ssh_upload:
 		--exclude .git \
 		--exclude codesys \
 		--exclude uv.lock \
+		--exclude __pycache__ \
 		./ ${USER}@${HOST}:xemax/xbox_opcua
 
 # files copied from Windows carry their «downloaded from the internet» mark as file:Zone.Identifier
